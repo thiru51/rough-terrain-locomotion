@@ -11,10 +11,14 @@ venv/
 # training artifacts — never commit
 logs/
 runs/
-data/
+/data/
 results/**
+!results/**/
 !results/.gitkeep
 !results/schema.md
+!results/**/*.json
+!results/**/*.md
+!results/**/*.png
 *.pt
 *.pth
 *.onnx

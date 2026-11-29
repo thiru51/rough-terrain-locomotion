@@ -31,14 +31,18 @@ class ContextBuffer {
     step_ = 0;
   }
 
+  // Slot i pairs (o_i, a_i), as in training. A new observation opens a slot
+  // whose action stays zero until push_action fills it; the model never sees
+  // that zero, because the action head reads the observation token before it.
   void push_observation(const float* obs) {
     std::rotate(obs_.begin(), obs_.begin() + obs_dim_, obs_.end());
     std::copy(obs, obs + obs_dim_, obs_.end() - obs_dim_);
+    std::rotate(actions_.begin(), actions_.begin() + act_dim_, actions_.end());
+    std::fill(actions_.end() - act_dim_, actions_.end(), 0.0f);
     refresh_timesteps();
   }
 
   void push_action(const float* action) {
-    std::rotate(actions_.begin(), actions_.begin() + act_dim_, actions_.end());
     std::copy(action, action + act_dim_, actions_.end() - act_dim_);
     ++step_;
     refresh_timesteps();
