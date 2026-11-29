@@ -9,9 +9,12 @@ Stages (one Isaac Sim process each, because Kit cannot be relaunched in-process)
     distill  record the teacher, fit TERT offline, then online-correction rounds
              (TERT drives, the teacher labels the states TERT actually reaches)
     eval     every policy on a fixed grid of terrain types x difficulty levels
+    video    the same policies one after another on one grid cell, camera following
 
 The teacher is Isaac Lab's rough-terrain A1 policy trained with PPO: proprioception
-(48) plus a 17 x 11 height scan (187). The deployable policies see only the 48.
+(48) plus a 17 x 11 height scan (187). The deployable policies see only the 48, or
+with --student_start 3 only dims 3..47, i.e. without base linear velocity, which a
+real A1 cannot measure directly.
 """
 
 import argparse
@@ -26,7 +29,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 parser = argparse.ArgumentParser(description="TERT distillation and evaluation in Isaac Lab.")
-parser.add_argument("--stage", choices=["distill", "eval"], required=True)
+parser.add_argument("--stage", choices=["distill", "eval", "video"], required=True)
 parser.add_argument("--task", default="Isaac-Velocity-Rough-Unitree-A1-v0")
 parser.add_argument("--agent", default="rsl_rl_cfg_entry_point")
 parser.add_argument("--teacher", required=True, help="teacher checkpoint (rsl_rl model_*.pt)")
@@ -34,6 +37,8 @@ parser.add_argument("--blind_ppo", default=None, help="proprio-only PPO checkpoi
 parser.add_argument("--out", required=True, help="output directory for checkpoints and metrics")
 parser.add_argument("--num_envs", type=int, default=2048)
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--student_start", type=int, default=0,
+                    help="first proprio dim the students see; 3 drops base linear velocity")
 # distillation budget
 parser.add_argument("--offline_steps", type=int, default=1000)
 parser.add_argument("--offline_updates", type=int, default=20000)
@@ -48,6 +53,10 @@ parser.add_argument("--eval_levels", type=int, default=5)
 parser.add_argument("--eval_per_cell", type=int, default=32)
 parser.add_argument("--eval_steps", type=int, default=1000)
 parser.add_argument("--eval_speed", type=float, default=0.6)
+# video
+parser.add_argument("--video_cell", default="stairs_down/L2", help="terrain/level, names as in eval tables")
+parser.add_argument("--video_steps", type=int, default=500, help="policy steps per clip (50 Hz)")
+parser.add_argument("--video_policies", default="teacher (privileged),PPO (blind MLP),TERT")
 
 from isaaclab_tasks.utils import add_launcher_args, launch_simulation, setup_preset_cli  # noqa: E402
 
@@ -71,6 +80,8 @@ from tert.training.imitation import masked_action_loss  # noqa: E402
 
 PROPRIO = A1.proprio_dim  # 48, the leading block of Isaac Lab's policy observation
 ACT = A1.num_actions  # 12
+S0 = args_cli.student_start  # students see obs[:, S0:PROPRIO]
+SDIM = PROPRIO - S0
 VARIANT_CONTEXT = {"tert": 20, "nohist": 1}
 
 
@@ -100,40 +111,46 @@ def load_mlp_actor(path, device):
 
 
 class MLPRunner:
-    """Stateless policy over a fixed slice of the observation."""
+    """Stateless policy over a fixed slice of the observation.
+
+    A proprio-only MLP narrower than 48 was trained with the leading terms removed
+    (45 = no base linear velocity), so it reads the trailing dims of the proprio block.
+    """
 
     def __init__(self, mlp, in_dim):
         self.mlp, self.in_dim = mlp, in_dim
+        self.start = PROPRIO - in_dim if in_dim < PROPRIO else 0
+        self.end = self.start + in_dim
 
     def reset(self, env_ids=None):
         pass
 
     @torch.no_grad()
     def act(self, obs):
-        return self.mlp(obs[:, : self.in_dim])
+        return self.mlp(obs[:, self.start : self.end])
 
 
 class TertRunner:
-    def __init__(self, model, normalizer, num_envs, device):
-        self.model, self.normalizer = model.eval(), normalizer
-        self.ctx = ContextWindow(num_envs, PROPRIO, ACT, model.cfg.context_len, device)
+    def __init__(self, model, normalizer, num_envs, device, start=0):
+        self.model, self.normalizer, self.start = model.eval(), normalizer, start
+        self.ctx = ContextWindow(num_envs, model.cfg.obs_dim, ACT, model.cfg.context_len, device)
 
     def reset(self, env_ids=None):
         self.ctx.reset(env_ids)
 
     @torch.no_grad()
     def act(self, obs):
-        return self.ctx.act(self.model, self.normalizer(obs[:, :PROPRIO]))
+        return self.ctx.act(self.model, self.normalizer(obs[:, self.start : PROPRIO]))
 
 
 # --------------------------------------------------------------------------- data
 
 
 class Chunk:
-    """One rollout, stored time-major: obs (T,N,48) fp16, actions, labels, episode step."""
+    """One rollout, stored time-major: student obs (T,N,SDIM) fp16, actions, labels, episode step."""
 
     def __init__(self, T, N, device):
-        self.obs = torch.zeros(T, N, PROPRIO, dtype=torch.float16, device=device)
+        self.obs = torch.zeros(T, N, SDIM, dtype=torch.float16, device=device)
         self.actions = torch.zeros(T, N, ACT, dtype=torch.float16, device=device)
         self.labels = torch.zeros(T, N, ACT, dtype=torch.float16, device=device)
         self.ep_step = torch.zeros(T, N, dtype=torch.long, device=device)
@@ -190,7 +207,7 @@ def rollout(env, actor, teacher, num_steps, record=True):
     for t in range(num_steps):
         action = actor.act(obs)
         if record:
-            chunk.obs[t] = obs[:, :PROPRIO]
+            chunk.obs[t] = obs[:, S0:PROPRIO]
             chunk.actions[t] = action
             chunk.labels[t] = teacher.act(obs)
             chunk.ep_step[t] = ep_step
@@ -242,6 +259,7 @@ def save_model(path, model, normalizer, extra=None):
             "model": model.state_dict(),
             "cfg": dataclasses.asdict(model.cfg),
             "normalizer": normalizer.state_dict(),
+            "obs_start": S0,
             **(extra or {}),
         },
         path,
@@ -253,7 +271,7 @@ def load_model(path, device):
     model = TerrainTransformer(TransformerConfig(**ck["cfg"]))
     model.load_state_dict(ck["model"])
     norm = ObservationNormalizer.from_state_dict(ck["normalizer"], device=device)
-    return model.eval().to(device), norm
+    return model.eval().to(device), norm, ck.get("obs_start", 0)
 
 
 # --------------------------------------------------------------------------- stages
@@ -267,15 +285,15 @@ def stage_distill(env, out, device):
     offline, tstats = rollout(env, teacher, teacher, args_cli.offline_steps)
     log(f"teacher rollout stats {tstats}")
 
-    normalizer = ObservationNormalizer(PROPRIO, device=device)
-    normalizer.update(offline.obs.reshape(-1, PROPRIO).float())
+    normalizer = ObservationNormalizer(SDIM, device=device)
+    normalizer.update(offline.obs.reshape(-1, SDIM).float())
     normalizer.freeze()
 
     report = {"teacher_rollout": tstats, "variants": {}}
     for variant in args_cli.variants.split(","):
         K = VARIANT_CONTEXT[variant]
         torch.manual_seed(args_cli.seed)
-        model = TerrainTransformer(TransformerConfig(obs_dim=PROPRIO, act_dim=ACT, context_len=K)).to(device)
+        model = TerrainTransformer(TransformerConfig(obs_dim=SDIM, act_dim=ACT, context_len=K)).to(device)
         log(f"[{variant}] params {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M, context {K}")
 
         chunks = [offline]
@@ -287,7 +305,7 @@ def stage_distill(env, out, device):
         rec = {"offline_fit": hist, "oc": []}
 
         for it in range(args_cli.oc_iters):
-            runner = TertRunner(model, normalizer, env.num_envs, device)
+            runner = TertRunner(model, normalizer, env.num_envs, device, S0)
             chunk, stats = rollout(env, runner, teacher, args_cli.oc_steps)
             log(f"[{variant}] OC iter {it}: student rollout {stats}")
             chunks.append(chunk)
@@ -297,7 +315,7 @@ def stage_distill(env, out, device):
             )
             rec["oc"].append({"iter": it, "student_rollout_before_fit": stats, "fit": h})
         # final on-policy check after the last fit
-        runner = TertRunner(model, normalizer, env.num_envs, device)
+        runner = TertRunner(model, normalizer, env.num_envs, device, S0)
         _, stats = rollout(env, runner, teacher, args_cli.oc_steps, record=False)
         rec["final_student_rollout"] = stats
         log(f"[{variant}] after OC: {stats}")
@@ -397,18 +415,23 @@ def evaluate(env, runner, level_ids, type_ids, types):
     return {"overall": overall, "cells": table}
 
 
-def stage_eval(env, out, device, types):
-    u = env.unwrapped
-    terrain = u.scene.terrain
-    N = env.num_envs
-    n_types, n_levels = len(types), args_cli.eval_levels
+def grid_ids(N, n_types, n_levels, device):
+    """Robot n sits on terrain type (n // (N / n_types)) and level n % n_levels."""
     idx = torch.arange(N, device=device)
-    type_ids = (idx // (N // n_types)) % n_types
-    level_ids = idx % n_levels
+    return (idx // (N // n_types)) % n_types, idx % n_levels
+
+
+def place_on_grid(env, types):
+    terrain = env.unwrapped.scene.terrain
+    type_ids, level_ids = grid_ids(env.num_envs, len(types), args_cli.eval_levels, env.unwrapped.device)
     terrain.terrain_types[:] = type_ids
     terrain.terrain_levels[:] = level_ids
     terrain.env_origins[:] = terrain.terrain_origins[level_ids, type_ids]
+    return level_ids, type_ids
 
+
+def build_policies(out, device, N):
+    """name -> factory for a fresh runner, for every checkpoint that exists."""
     policies = {}
     tmlp, tdim = load_mlp_actor(args_cli.teacher, device)
     policies["teacher (privileged)"] = lambda: MLPRunner(tmlp, tdim)
@@ -419,10 +442,19 @@ def stage_eval(env, out, device, types):
         for kind in ("offline", "oc"):
             path = out / f"{variant}_{kind}.pt"
             if path.exists():
-                model, norm = load_model(path, device)
+                model, norm, start = load_model(path, device)
                 label = {"tert": "TERT", "nohist": "TERT no-history"}[variant]
                 label += "" if kind == "oc" else " w/o OC"
-                policies[label] = (lambda m=model, nz=norm: TertRunner(m, nz, N, device))
+                policies[label] = (lambda m=model, nz=norm, s=start: TertRunner(m, nz, N, device, s))
+    return policies
+
+
+def stage_eval(env, out, device, types):
+    u = env.unwrapped
+    N = env.num_envs
+    n_levels = args_cli.eval_levels
+    level_ids, type_ids = place_on_grid(env, types)
+    policies = build_policies(out, device, N)
 
     results = {"grid": {"types": [TERRAIN_NAMES.get(t, t) for t in types], "levels": n_levels,
                         "robots": N, "speed_cmd": args_cli.eval_speed, "seconds": args_cli.eval_steps * u.step_dt},
@@ -437,29 +469,108 @@ def stage_eval(env, out, device, types):
     log("evaluation done")
 
 
+def video_env_index(types):
+    """The first robot on --video_cell, e.g. stairs_down/L2."""
+    tname, lv = args_cli.video_cell.split("/")
+    names = [TERRAIN_NAMES.get(t, t) for t in types]
+    type_ids, level_ids = grid_ids(len(types) * args_cli.eval_levels * args_cli.eval_per_cell,
+                                   len(types), args_cli.eval_levels, "cpu")
+    hits = ((type_ids == names.index(tname)) & (level_ids == int(lv[1:]))).nonzero()
+    return int(hits[0])
+
+
+@torch.no_grad()
+def stage_video(env, out, device, types, follow):
+    """One clip per policy on the same robot slot, side camera tracking the base, then ffmpeg."""
+    import subprocess
+
+    import numpy as np
+    from isaacsim.core.rendering_manager import ViewportManager
+    from PIL import Image, ImageDraw, ImageFont
+
+    u = env.unwrapped
+    robot = u.scene["robot"]
+    place_on_grid(env, types)
+    policies = build_policies(out, device, env.num_envs)
+    names = [p for p in args_cli.video_policies.split(",") if p in policies]
+    w, h = u.cfg.video_recorder.window_width, u.cfg.video_recorder.window_height
+    path = out / f"video_{args_cli.video_cell.replace('/', '_')}.mp4"
+    fps = round(1.0 / u.step_dt)
+    ffmpeg = subprocess.Popen(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
+         "-r", str(fps), "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23", str(path)],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", 34)
+    except OSError:
+        font = ImageFont.load_default()
+
+    def frame(caption):
+        p = robot.data.root_pos_w.torch[follow].tolist()
+        ViewportManager.set_camera_view(
+            "/OmniverseKit_Persp", eye=[p[0] + 0.4, p[1] - 2.4, p[2] + 0.9], target=[p[0] + 0.4, p[1], p[2] - 0.1]
+        )
+        rgb = u.render()
+        img = Image.fromarray(np.ascontiguousarray(rgb))
+        ImageDraw.Draw(img).text((30, 24), caption, fill=(255, 255, 255), font=font,
+                                 stroke_width=3, stroke_fill=(0, 0, 0))
+        ffmpeg.stdin.write(img.tobytes())
+
+    summary = {"cell": args_cli.video_cell, "robot": follow, "clips": []}
+    for name in names:
+        runner = policies[name]()
+        obs = env.reset()[0]["policy"]
+        runner.reset()
+        for _ in range(10):  # the first frames after a reset come back blank
+            u.render()
+        start_x, falls = float(robot.data.root_pos_w.torch[follow, 0]), 0
+        for t in range(args_cli.video_steps):
+            action = runner.act(obs)
+            obs_td, _, dones, extras = env.step(action)
+            obs = obs_td["policy"]
+            dones = dones.bool()
+            tout = extras.get("time_outs", torch.zeros_like(dones)).bool()
+            falls += int(dones[follow] & ~tout[follow])
+            runner.reset(dones.nonzero(as_tuple=False).flatten())
+            frame(f"{name}   {args_cli.video_cell}   t = {t * u.step_dt:4.1f} s   falls: {falls}")
+        clip = {"policy": name, "falls": falls, "dx_m": float(robot.data.root_pos_w.torch[follow, 0]) - start_x}
+        log(f"video clip {clip}")
+        summary["clips"].append(clip)
+    ffmpeg.stdin.close()
+    ffmpeg.wait()
+    (out / f"video_{args_cli.video_cell.replace('/', '_')}.json").write_text(json.dumps(summary, indent=2))
+    log(f"video written to {path}")
+
+
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg, agent_cfg):
     out = Path(args_cli.out)
     out.mkdir(parents=True, exist_ok=True)
     env_cfg.seed = args_cli.seed
     types = None
-    if args_cli.stage == "eval":
+    if args_cli.stage in ("eval", "video"):
         types = configure_eval_cfg(env_cfg)
         n_cells = len(types) * args_cli.eval_levels
         env_cfg.scene.num_envs = n_cells * args_cli.eval_per_cell
     else:
         env_cfg.scene.num_envs = args_cli.num_envs
+    if args_cli.stage == "video":
+        args_cli.enable_cameras = True
     with launch_simulation(env_cfg, args_cli):
         env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
-        env = gym.make(args_cli.task, cfg=env_cfg)
+        render_mode = "rgb_array" if args_cli.stage == "video" else None
+        env = gym.make(args_cli.task, cfg=env_cfg, render_mode=render_mode)
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
         device = env.unwrapped.device
         torch.manual_seed(args_cli.seed)
         (out / f"{args_cli.stage}_args.json").write_text(json.dumps(vars(args_cli), indent=2, default=str))
         if args_cli.stage == "distill":
             stage_distill(env, out, device)
-        else:
+        elif args_cli.stage == "eval":
             stage_eval(env, out, device, types)
+        else:
+            stage_video(env, out, device, types, video_env_index(types))
         env.close()
 
 

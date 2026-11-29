@@ -1,0 +1,21 @@
+{
+  "cell": "stairs_up/L1",
+  "robot": 11,
+  "clips": [
+    {
+      "policy": "teacher (privileged)",
+      "falls": 0,
+      "dx_m": 4.854555130004883
+    },
+    {
+      "policy": "PPO (blind MLP)",
+      "falls": 0,
+      "dx_m": 1.3502426147460938
+    },
+    {
+      "policy": "TERT",
+      "falls": 0,
+      "dx_m": 4.041269779205322
+    }
+  ]
+}

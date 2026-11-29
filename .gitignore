@@ -39,3 +39,4 @@ cpp/build/
 .env
 *.pem
 *.key
+!results/**/*.mp4

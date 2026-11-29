@@ -67,9 +67,50 @@ These are hypotheses, not findings:
 - **One training seed.** The evaluation spread is about 3 points, so a 1-point difference
   between TERT and no-history means nothing either way.
 
-Next runs, in order: train longer; drop base linear velocity from the student's input (the
-deployment-realistic setting, where history should matter most); add contact forces and
-dynamics parameters to the teacher; three training seeds.
+Next runs, in order: ~~drop base linear velocity from the student's input~~ (done, see below:
+history then helps); train longer; add contact forces and dynamics parameters to the
+teacher; three training seeds.
+
+## Second run: students without base linear velocity (29 Nov 2026, evening)
+
+A real A1 cannot measure its base linear velocity directly, and that signal may have given
+the no-history model what history otherwise provides. So every student and the blind PPO
+baseline were retrained on the 45 proprioceptive dims without it (`--student_start 3`,
+blind PPO with `base_lin_vel=null`). The teacher and the budget are unchanged. Raw numbers:
+[`results/isaaclab_a1_nolinvel/`](../results/isaaclab_a1_nolinvel/).
+
+| Policy | Survival (mean of 2 eval seeds) | Distance (m) |
+|---|---|---|
+| Teacher, PPO (sees terrain) | 87.3% | 8.62 |
+| PPO trained blind, no lin vel | 78.4% | 5.95 |
+| TERT, offline pass only | 59.6% | 6.61 |
+| **TERT, + online correction** | **76.0%** | **8.32** |
+| No-history TERT, offline only | 56.8% | 5.16 |
+| No-history TERT, + online correction | 71.6% | 7.80 |
+
+Per seed, TERT vs no-history: 77.3% vs 73.2% and 74.7% vs 70.0%. During training
+rollouts after correction, TERT fell 0.74 times per robot-minute vs 1.12 for no-history.
+
+What changes:
+
+1. **History now helps.** Without the velocity shortcut, the 20-step context beats the
+   one-step model by about 4 points on both evaluation seeds (the gap between seeds is
+   about 3), and walks 0.5 m further. That is the direction the paper claims. It is still
+   one training seed, so it is evidence, not proof.
+2. **Survival alone misleads.** Blind PPO without velocity survives more (78%) but walks
+   least (5.95 m): on stairs up it survives 85% of episodes yet reaches only 0.77 m on the
+   hardest level, because it stops at the first step. Survival and distance have to be
+   read together.
+3. **Distillation and online correction still carry most of the gain** (TERT offline 59.6%
+   → 76.0% after correction).
+
+## Videos
+
+[`video_stairs_up_L1.mp4`](../results/isaaclab_a1/video_stairs_up_L1.mp4) and
+[`video_stairs_down_L1.mp4`](../results/isaaclab_a1/video_stairs_down_L1.mp4): teacher,
+blind PPO, then TERT (first run, with base velocity), 10 s each on the same robot slot,
+camera following from the side. Made with `./scripts/run_isaaclab.sh video --eval_per_cell 2
+--video_cell stairs_up/L1`. One robot per clip, so these illustrate; the tables above measure.
 
 ## Online-correction curve
 
