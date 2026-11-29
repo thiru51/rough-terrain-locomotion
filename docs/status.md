@@ -2,7 +2,8 @@
 
 What actually works, updated per commit, so I don't end up claiming something I haven't run.
 
-**Nothing has been trained. No number in this repo is measured.**
+**First training runs done (29 Nov 2026, Isaac Lab 3, one training seed).** Measured numbers
+live in `docs/results.md` and `results/isaaclab_a1/`; nothing else in the repo is a result.
 
 Legend — **[C]** core locomotion system · **[E]** engineering extension around it
 
@@ -42,6 +43,16 @@ Written, reviewed, and covered by passing tests.
 | TorchScript export (`tert/deployment/export.py`) | [E] | Normalisation folded into the artifact |
 | C++ context buffer (`cpp/.../context_buffer.hpp`) | [E] | Builds and passes standalone, no LibTorch |
 
+## Trained and measured
+
+| Item | | Notes |
+|---|---|---|
+| Teacher PPO on Isaac Lab A1 rough terrain | [C] | 1,500 iterations x 4096 envs, 37 min; height scan only as privileged input |
+| Blind PPO baseline | [C] | Same budget, policy and critic see the 48 proprio dims only |
+| TERT offline pass + 8 online-correction rounds | [C] | `scripts/isaaclab_tert.py --stage distill` |
+| No-history ablation (context 1) | [C] | Same pipeline |
+| Evaluation grid, 6 terrains x 5 levels x 32 robots, 2 eval seeds | [C] | `--stage eval`; `scripts/summarize_results.py` |
+
 ## Implemented but unverified
 
 Code exists and imports cleanly, but has not been validated against real physics.
@@ -61,8 +72,6 @@ Code exists and imports cleanly, but has not been validated against real physics
 
 | Item | | |
 |---|---|---|
-| Isaac Gym backend binding the env to the simulator | [C] | Requires Isaac Gym Preview under WSL2 |
-| Stage driver scripts wiring collection → fit → checkpoint | [C] | |
 | GRU baseline + recurrent PPO storage | [C] | Needs sequence minibatches; not started |
 | RMA latent-regression training loop | [C] | Models exist; the fit loop does not |
 | Ablation configs wiring the suite to trained checkpoints | [C] | Harness exists; nothing to load yet |
@@ -85,6 +94,5 @@ Code exists and imports cleanly, but has not been validated against real physics
 
 ## On results
 
-There are none yet, and the README says so. When the comparison and ablation scripts have
-actually been run, their raw outputs go in `results/` and the claims here get updated to
-match — not before.
+See `docs/results.md`. One training seed: treat differences of a few points as noise.
+Not yet run: RMA/TCN and StackedPPO baselines, the attention analysis, any hardware.

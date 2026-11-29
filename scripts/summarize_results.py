@@ -98,3 +98,21 @@ if dist_path.exists():
     ax.legend()
     fig.tight_layout()
     fig.savefig(out / "online_correction.png", dpi=130)
+
+# evaluation-seed check: same checkpoints, different spawn poses and sensor noise
+seeds = sorted(out.glob("eval_results_seed*.json"))
+if len(seeds) > 1:
+    runs = [json.loads(p.read_text())["policies"] for p in seeds]
+    extra = ["\nEvaluation-seed check (same checkpoints; spawn poses and sensor noise re-drawn):\n"]
+    extra.append("| Policy | " + " | ".join(p.stem.split("_")[-1] for p in seeds) + " | mean survival | mean distance (m) |")
+    extra.append("|---|" + "---|" * (len(seeds) + 2))
+    for name in runs[0]:
+        surv = [r[name]["overall"]["survived"] for r in runs]
+        dist = [r[name]["overall"]["distance_m"] for r in runs]
+        extra.append(
+            f"| {name} | " + " | ".join(f"{s:.1%}" for s in surv)
+            + f" | {sum(surv) / len(surv):.1%} | {sum(dist) / len(dist):.2f} |"
+        )
+    with open(out / "summary.md", "a") as f:
+        f.write("\n".join(extra) + "\n")
+    print("\n".join(extra))

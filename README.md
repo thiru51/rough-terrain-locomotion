@@ -5,9 +5,13 @@ A transformer policy that walks a quadruped over slopes, stairs and broken groun
 the ground through its joints and infers what it is standing on from the last 20 control
 steps.
 
-Side project, in progress. The model, training pipeline, terrain generation and evaluation
-harness are written and unit tested. **Nothing has been trained yet** — see
-[`docs/status.md`](docs/status.md) for exactly what exists and what doesn't.
+Side project, in progress. First trained results (Isaac Lab, Unitree A1, Nov 2026): the
+distilled transformer survives **74.8%** of 20 s runs over stairs, boxes, rough ground and
+slopes with no terrain sensing, vs **68.0%** for PPO trained blind and **87.3%** for the
+teacher that can see the ground. Online correction is what gets it there (61.9% without it).
+The 20-step history did **not** beat a no-history ablation in this run. Details:
+[`docs/results.md`](docs/results.md); how it was run: [`docs/isaaclab.md`](docs/isaaclab.md);
+what exists: [`docs/status.md`](docs/status.md).
 
 ```
 sensors → 20-step history → causal transformer → joint targets → PD → 12 motors @ 50 Hz
@@ -58,7 +62,8 @@ tert/
   models/      transformer, teacher, privileged encoder
     baselines/ TCN latent-estimator, stacked-history MLP
   training/    PPO, rollout collection, the two-pass imitation loop
-  backends/    simulator interface (Isaac Gym adapter pending)
+  data/        rolling context window, normaliser, windowed dataset
+  backends/    simulator interface (Isaac Lab driver lives in scripts/)
   eval/        metrics and ablations
 robotics/      state estimation, control, transforms   [planned]
 cpp/           TorchScript inference runner            [planned]
@@ -102,15 +107,13 @@ it being installed.
 
 ## Status
 
-61 tests pass. The whole pipeline runs end to end against a stub environment; what's missing
-is the adapter that fills observations from real physics.
-
-No performance number appears anywhere in this repo, because none has been measured. When
-training runs, results land in `results/`.
+101 tests pass. Training runs on Isaac Lab 3 (`scripts/run_isaaclab.sh`); the Isaac Gym
+backend from the original plan was never built. One training seed so far; results and
+their limits are in [`docs/results.md`](docs/results.md).
 
 ## Where it's going
 
-- Isaac Gym backend, then a first teacher training run
+- Longer distillation, three training seeds, and a student without base linear velocity
 - EKF/UKF base-state estimation from IMU and encoders
 - C++ inference node and ROS2 integration
 - Sensor dropout and degradation during training
